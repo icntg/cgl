@@ -394,7 +394,7 @@ func chacha20QR(a, b, c, d *uint32) {
 	*b = rotl32(*b, 7)
 }
 
-// hChaCha20(key[32], nonce[16]) → out[32]. Matches the HChaCha20 primitive.
+// hChaCha20(key[32], nonce[16]) -> out[32]. Matches the HChaCha20 primitive.
 func hChaCha20(key, nonce []byte) [32]byte {
 	var x [16]uint32
 	x[0] = 0x61707865
