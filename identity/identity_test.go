@@ -5,8 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
-	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -381,35 +379,21 @@ func TestEncodedObjectID(t *testing.T) {
 }
 
 func TestMachineFingerprint(t *testing.T) {
-	// Lower case hex pairs separated by colons, the format of net.HardwareAddr.String().
-	macs := append([]string(nil), collectMACs()...)
-	format := regexp.MustCompile(`^([0-9a-f]{2}:)*[0-9a-f]{2}$`)
-	for _, mac := range macs {
-		if !format.MatchString(mac) {
-			t.Errorf("MAC %q is not in the format of net.HardwareAddr", mac)
-		}
+	// The fingerprint is the first 3 bytes of the SHA256 of the host name.
+	host, err := os.Hostname()
+	if err != nil || len(host) == 0 {
+		t.Skip("there is no host name: the fingerprint is random")
 	}
-	sort.Strings(macs)
-	first := machineFingerprint()
-	if first != machineFingerprint() {
+	expect := hash3([]byte(host))
+	if first := machineFingerprint(); first != expect {
+		t.Errorf("fingerprint = % x, want % x (SHA256 of the host name %q)", first, expect, host)
+	}
+	if machineFingerprint() != expect {
 		t.Error("the fingerprint is not stable")
 	}
-	var expect [3]byte
-	if len(macs) > 0 {
-		expect = hash3([]byte(strings.Join(macs, ",")))
-	} else {
-		host, err := os.Hostname()
-		if err != nil || len(host) == 0 {
-			t.Skip("no MAC and no host name: the fingerprint is random")
-		}
-		expect = hash3([]byte(host))
-	}
-	if first != expect {
-		t.Errorf("fingerprint = % x, want % x", first, expect)
-	}
 	// The generator uses the same fingerprint.
-	if id := NewObjectID(); !bytes.Equal(id[4:7], first[:]) {
-		t.Errorf("the id carries % x, want the fingerprint % x", id[4:7], first)
+	if id := NewObjectID(); !bytes.Equal(id[4:7], expect[:]) {
+		t.Errorf("the id carries % x, want the fingerprint % x", id[4:7], expect)
 	}
 }
 

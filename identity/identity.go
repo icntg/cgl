@@ -1,8 +1,8 @@
 // Package identity provides base32x encoding and the 12-byte ObjectId generator.
 //
 // It is the Go counterpart of the C++ header ccl/cpp/utility/identity.hpp (namespace cpl::identity)
-// and of the Python module cpl/identity/identity.py: the three give the same bytes for the same
-// input, and the ids that they generate on one machine carry the same host fingerprint.
+// and of the Python module cpl/identity/identity.py: base32x gives the same bytes in the three
+// languages, and the ObjectId has the same layout.
 //
 // # base32x
 //
@@ -27,8 +27,9 @@
 //		| TIMESTAMP (4) | MACHINE (3) | PID (2) | COUNTER (3) |
 //
 //	  - TIMESTAMP: Unix seconds, big endian.
-//	  - MACHINE: the first 3 bytes of the SHA256 of the sorted MAC list (comma-joined). Without a
-//	    MAC it is the same of the host name, and it is random when there is no host name either.
+//	  - MACHINE: the first 3 bytes of the SHA256 of the host name (os.Hostname). The MAC addresses
+//	    of the adapters are not read: it is not available on every system. Without a host name
+//	    the bytes are random.
 //	  - PID: big endian. The value 1 (the init process of a container) is replaced by a random value.
 //	  - COUNTER: a process-wide counter that starts from system randomness, big endian.
 package identity
@@ -39,7 +40,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -235,18 +235,10 @@ func objectIDPID() uint16 {
 	return binary.BigEndian.Uint16(seed[:])
 }
 
-// machineFingerprint returns the 3 bytes that tell one machine from another:
-//
-//  1. the first 3 bytes of the SHA256 of the sorted MAC list (comma-joined);
-//  2. the same of the host name, when no MAC can be read;
-//  3. random bytes, when there is no host name either.
-//
-// The C++ layer and the Python module derive the fingerprint in the same way.
+// machineFingerprint returns the 3 bytes that tell one machine from another: the first 3 bytes
+// of the SHA256 of the host name. The MAC addresses of the adapters are not read: it is not
+// available on every system. When there is no host name, the bytes are random.
 func machineFingerprint() (out [3]byte) {
-	if macs := collectMACs(); len(macs) > 0 {
-		sort.Strings(macs)
-		return hash3([]byte(strings.Join(macs, ",")))
-	}
 	if host, err := os.Hostname(); err == nil && len(host) > 0 {
 		return hash3([]byte(host))
 	}
@@ -264,8 +256,7 @@ func hash3(in []byte) (out [3]byte) {
 // NewObjectID generates a 12-byte ObjectId. It is safe for concurrent use.
 //
 // Layout: | TIMESTAMP (4) | MACHINE (3) | PID (2) | COUNTER (3) |, as the package comment
-// describes. The ids that the C++ layer and the Python module generate on the same machine carry
-// the same MACHINE bytes.
+// describes.
 func NewObjectID() []byte {
 	state.once.Do(state.init)
 	state.mu.Lock()
