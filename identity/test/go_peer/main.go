@@ -61,6 +61,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "EncodeForID of a generated id failed:", err)
 		os.Exit(1)
 	}
+	docker := identity.DockerID()
+	if docker == "" {
+		docker = "-"
+	}
+	fmt.Println("docker " + docker)
 	fmt.Println("machine " + hex.EncodeToString(id[4:7]))
 	fmt.Printf("pid %d\n", os.Getpid())
 	fmt.Println("gen " + hex.EncodeToString(id))

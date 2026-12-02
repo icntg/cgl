@@ -30,7 +30,9 @@
 //	  - MACHINE: the first 3 bytes of the SHA256 of the host name (os.Hostname). The MAC addresses
 //	    of the adapters are not read: it is not available on every system. Without a host name
 //	    the bytes are random.
-//	  - PID: big endian. The value 1 (the init process of a container) is replaced by a random value.
+//	  - PID: big endian. In docker these are the first 2 bytes of the id of the container. The
+//	    process is pid 1 in many containers, so the pid does not tell the containers of one host
+//	    apart. Outside docker they are the process id, also when it is 1.
 //	  - COUNTER: a process-wide counter that starts from system randomness, big endian.
 package identity
 
@@ -40,6 +42,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -199,14 +204,16 @@ func Base32xDecode(in string) ([]byte, error) {
 	return out, nil
 }
 
-// objectIDState is the process-wide state of the generator: the host fingerprint, the process id
-// and the counter. It is initialized on the first call of NewObjectID.
+// objectIDState is the process-wide state of the generator: the host fingerprint, the id of the
+// docker container, the 2 bytes of the pid field and the counter. It is initialized on the first
+// call of NewObjectID.
 type objectIDState struct {
-	once    sync.Once
-	mu      sync.Mutex
-	machine [3]byte
-	pid     uint16
-	counter uint32
+	once     sync.Once
+	mu       sync.Mutex
+	machine  [3]byte
+	dockerID string
+	pid      uint16
+	counter  uint32
 }
 
 var state objectIDState
@@ -219,20 +226,79 @@ func (s *objectIDState) init() {
 	rand.Read(seed[:])
 	s.counter = binary.BigEndian.Uint32(seed[:])
 	s.machine = machineFingerprint()
-	s.pid = objectIDPID()
+	s.dockerID = DockerID()
+	s.pid = s.pidValue()
 }
 
-// objectIDPID returns the 2 bytes of the process id, or a random value for process 1.
-//
-// Process 1 is the init process of a container. A random value keeps the ids of the containers of
-// one host apart.
-func objectIDPID() uint16 {
-	if pid := os.Getpid(); pid > 1 {
-		return uint16(pid & 0xffff)
+// dockerEnvFile: docker creates it in every container that it starts.
+const dockerEnvFile = "/.dockerenv"
+
+var (
+	// dockerIDInMounts: the bind mounts of docker end with "<id>/hostname", "<id>/hosts" or
+	// "<id>/resolv.conf".
+	dockerIDInMounts = regexp.MustCompile(`([0-9a-f]{64})/(?:hostname|hosts|resolv\.conf)`)
+	// dockerIDInCgroup: the cgroup of the container is "/docker/<id>" (cgroup v1), or
+	// "docker-<id>.scope" (cgroup v2 with the driver of systemd).
+	dockerIDInCgroup = regexp.MustCompile(`docker[-/]([0-9a-f]{64})`)
+	// shortID: docker names a container after the first 12 digits of its id.
+	shortID = regexp.MustCompile(`^[0-9a-f]{12}$`)
+)
+
+// readText returns the bytes of a file, or nil when it cannot be read.
+func readText(path string) []byte {
+	out, err := os.ReadFile(path)
+	if err != nil {
+		return nil
 	}
-	var seed [2]byte
-	rand.Read(seed[:])
-	return binary.BigEndian.Uint16(seed[:])
+	return out
+}
+
+// DockerID returns the id of the docker container that the process runs in, or "".
+//
+// Docker gives a container an id of 64 hex digits. The id is in one of three places:
+//
+//  1. /proc/self/mountinfo: the bind mounts of docker end with "<id>/hostname", "<id>/hosts" or
+//     "<id>/resolv.conf". This works in every docker container.
+//  2. /proc/self/cgroup: "/docker/<id>" (cgroup v1), or "docker-<id>.scope" (cgroup v2 with the
+//     driver of systemd). A container on cgroup v2 reads "0::/" here.
+//  3. The host name, when it is 12 hex digits and /.dockerenv exists. Docker names a container
+//     after the first 12 digits of its id, when the container gets no host name.
+func DockerID() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	host, _ := os.Hostname()
+	_, statErr := os.Stat(dockerEnvFile)
+	return dockerIDFrom(readText("/proc/self/mountinfo"), readText("/proc/self/cgroup"), host, statErr == nil)
+}
+
+// dockerIDFrom takes what the system says (the texts of the two files, the host name, and
+// whether /.dockerenv exists) and returns the id from the first source that has it.
+func dockerIDFrom(mounts, cgroup []byte, hostname string, dockerEnv bool) string {
+	if m := dockerIDInMounts.FindSubmatch(mounts); m != nil {
+		return string(m[1])
+	}
+	if m := dockerIDInCgroup.FindSubmatch(cgroup); m != nil {
+		return string(m[1])
+	}
+	if dockerEnv && shortID.MatchString(hostname) {
+		return hostname
+	}
+	return ""
+}
+
+// pidValue returns the 2 bytes of the ObjectId that tell processes and containers apart.
+//
+// In docker they are the first 2 bytes of the id of the container. The process is pid 1 in many
+// containers, so the pid does not tell the containers of one host apart. Outside docker they are
+// the process id, also when it is 1.
+func (s *objectIDState) pidValue() uint16 {
+	if len(s.dockerID) >= 12 {
+		// The id is made of hex digits, so the conversion cannot fail.
+		value, _ := strconv.ParseUint(s.dockerID[:4], 16, 16)
+		return uint16(value)
+	}
+	return uint16(os.Getpid() & 0xffff)
 }
 
 // machineFingerprint returns the 3 bytes that tell one machine from another: the first 3 bytes

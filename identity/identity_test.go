@@ -2,9 +2,13 @@ package identity
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"os"
+	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -310,10 +314,15 @@ func TestObjectIDLayout(t *testing.T) {
 	if !bytes.Equal(id0[4:9], id1[4:9]) {
 		t.Errorf("machine and pid differ: % x and % x", id0[4:9], id1[4:9])
 	}
-	if pid := os.Getpid(); pid > 1 {
-		if got := uint16(id0[7])<<8 | uint16(id0[8]); got != uint16(pid&0xffff) {
-			t.Errorf("pid field = %d, want %d", got, pid&0xffff)
-		}
+	// In docker the field holds the first 2 bytes of the id of the container, else the pid.
+	var want uint16
+	if len(state.dockerID) >= 12 {
+		want = hexToUint16(state.dockerID[:4])
+	} else {
+		want = uint16(os.Getpid() & 0xffff)
+	}
+	if got := binary.BigEndian.Uint16(id0[7:9]); got != want {
+		t.Errorf("pid field = %d, want %d", got, want)
 	}
 	// The counter increases by 1.
 	if c0, c1 := bigEndian(id0[9:12]), bigEndian(id1[9:12]); c1 != (c0+1)&0xffffff {
@@ -394,6 +403,135 @@ func TestMachineFingerprint(t *testing.T) {
 	// The generator uses the same fingerprint.
 	if id := NewObjectID(); !bytes.Equal(id[4:7], expect[:]) {
 		t.Errorf("the id carries % x, want the fingerprint % x", id[4:7], expect)
+	}
+}
+
+func hexToUint16(digits string) uint16 {
+	value, err := strconv.ParseUint(digits, 16, 16)
+	if err != nil {
+		panic(err)
+	}
+	return uint16(value)
+}
+
+const (
+	containerID = "dffef50fb02c9a55e8d5fcc1294ab230fc8f22c7ea56d7dc8e333307049b03b5"
+	otherID     = "769089573cc9193d8a5865a184908129a72652b630441ad0f774f56540ad8960"
+)
+
+// mountInfo is the mount table of a container. docker keeps its data in /var/lib/docker here; the
+// line of resolv.conf is the same on a host that keeps them on a disk of their own.
+var mountInfo = strings.Join([]string{
+	"32 30 0:28 / / rw,relatime shared:1 - overlay overlay rw,relatime,lowerdir=/var/lib/docker/overlay2/l/merged,upperdir=/var/lib/docker/overlay2/4c1d0f/diff",
+	"213 32 8:1 /var/lib/docker/containers/" + containerID + "/hostname /etc/hostname rw,relatime - ext4 /dev/sda1 rw",
+	"214 32 8:1 /var/lib/docker/containers/" + containerID + "/hosts /etc/hosts rw,relatime - ext4 /dev/sda1 rw",
+	"215 32 8:1 /docker/containers/" + containerID + "/resolv.conf /etc/resolv.conf rw,relatime - ext4 /dev/sdb1 rw",
+	"216 32 0:29 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw",
+}, "\n") + "\n"
+
+func TestDockerIDInMounts(t *testing.T) {
+	if m := dockerIDInMounts.FindStringSubmatch(mountInfo); m == nil || m[1] != containerID {
+		t.Errorf("the mount table gives %q, want %s", m, containerID)
+	}
+	// Only "/hosts" is there: the other files are not mounted.
+	text := "1 0 8:1 /var/lib/docker/containers/" + otherID + "/hosts /etc/hosts rw - ext4 /dev/sda1 rw\n"
+	if m := dockerIDInMounts.FindStringSubmatch(text); m == nil || m[1] != otherID {
+		t.Errorf("the mount table gives %q, want %s", m, otherID)
+	}
+	// A short id does not count, and a run of more than 64 digits gives its last 64.
+	if m := dockerIDInMounts.FindStringSubmatch("aa/hosts"); m != nil {
+		t.Errorf("a short id gives %q", m)
+	}
+	longRun := strings.Repeat("0123456789abcdef", 5) // 80 digits; the last 64 are the id
+	if m := dockerIDInMounts.FindStringSubmatch(longRun + "/hostname"); m == nil || m[1] != longRun[16:] {
+		t.Errorf("80 digits give %q, want the last 64", m)
+	}
+	if m := dockerIDInMounts.FindStringSubmatch(""); m != nil {
+		t.Errorf("an empty mount table gives %q", m)
+	}
+}
+
+func TestDockerIDInCgroup(t *testing.T) {
+	// cgroup v1: every controller has a line.
+	v1 := "12:pids:/docker/" + containerID + "\n11:memory:/docker/" + containerID + "\n10:cpu,cpuacct:/cpu,cpuacct/\n"
+	if m := dockerIDInCgroup.FindStringSubmatch(v1); m == nil || m[1] != containerID {
+		t.Errorf("cgroup v1 gives %q, want %s", m, containerID)
+	}
+	// cgroup v2 with the driver of systemd.
+	v2 := "0::/system.slice/docker-" + otherID + ".scope\n"
+	if m := dockerIDInCgroup.FindStringSubmatch(v2); m == nil || m[1] != otherID {
+		t.Errorf("cgroup v2 gives %q, want %s", m, otherID)
+	}
+	// cgroup v2 in a container with its own cgroup namespace, which is the default: no id.
+	if m := dockerIDInCgroup.FindStringSubmatch("0::/\n"); m != nil {
+		t.Errorf("a private cgroup namespace gives %q", m)
+	}
+	// Another runtime is not docker.
+	text := "0::/system.slice/cri-containerd-" + otherID + ".scope\n"
+	if m := dockerIDInCgroup.FindStringSubmatch(text); m != nil {
+		t.Errorf("containerd gives %q", m)
+	}
+}
+
+func TestDockerIDFromTheSources(t *testing.T) {
+	// 1. The mount table, 2. the cgroup, 3. the host name.
+	if got := dockerIDFrom([]byte(mountInfo), []byte("0::/\n"), "my-container", true); got != containerID {
+		t.Errorf("the mount table gives %q, want %s", got, containerID)
+	}
+	cgroupV2 := "0::/system.slice/docker-" + otherID + ".scope\n"
+	if got := dockerIDFrom(nil, []byte(cgroupV2), "my-container", true); got != otherID {
+		t.Errorf("the cgroup gives %q, want %s", got, otherID)
+	}
+	// The mount table comes first.
+	if got := dockerIDFrom([]byte(mountInfo), []byte(cgroupV2), containerID[:12], true); got != containerID {
+		t.Errorf("the mount table gives %q, want %s", got, containerID)
+	}
+	// The host name: only in docker, and only when it is the short id.
+	if got := dockerIDFrom(nil, []byte("0::/\n"), containerID[:12], true); got != containerID[:12] {
+		t.Errorf("the host name gives %q, want the short id", got)
+	}
+	if got := dockerIDFrom(nil, []byte("0::/\n"), containerID[:12], false); got != "" {
+		t.Errorf("without /.dockerenv the host name gives %q", got)
+	}
+	if got := dockerIDFrom(nil, []byte("0::/\n"), "my-container", true); got != "" {
+		t.Errorf("a host name of its own gives %q", got)
+	}
+	if got := dockerIDFrom(nil, nil, "", false); got != "" {
+		t.Errorf("nothing gives %q", got)
+	}
+}
+
+func TestDockerIDOnThisMachine(t *testing.T) {
+	// The test can run on a host or in a docker container.
+	id := DockerID()
+	if state.dockerID != id {
+		t.Errorf("the state holds %q, DockerID gives %q", state.dockerID, id)
+	}
+	// The id has 64 digits, or 12 when it comes from the host name. It is empty on a host.
+	if !regexp.MustCompile(`^(?:[0-9a-f]{64}|[0-9a-f]{12})?$`).MatchString(id) {
+		t.Errorf("DockerID gives %q", id)
+	}
+	// A docker container always gives its id.
+	if _, err := os.Stat(dockerEnvFile); err == nil && runtime.GOOS == "linux" && id == "" {
+		t.Error("/.dockerenv exists, but DockerID gives no id")
+	}
+}
+
+func TestPidValueFollowsTheRules(t *testing.T) {
+	// In docker: the first 2 bytes of the id of the container.
+	state := &objectIDState{dockerID: containerID}
+	if got := state.pidValue(); got != hexToUint16(containerID[:4]) {
+		t.Errorf("in docker the field is %d, want %d", got, hexToUint16(containerID[:4]))
+	}
+	// The full id and its short form give the same 2 bytes.
+	state.dockerID = containerID[:12]
+	if got := state.pidValue(); got != hexToUint16(containerID[:4]) {
+		t.Errorf("the short id gives the field %d, want %d", got, hexToUint16(containerID[:4]))
+	}
+	// Outside docker: the process id, also when it is 1.
+	state.dockerID = ""
+	if got := state.pidValue(); got != uint16(os.Getpid()&0xffff) {
+		t.Errorf("outside docker the field is %d, want the pid %d", got, os.Getpid()&0xffff)
 	}
 }
 
